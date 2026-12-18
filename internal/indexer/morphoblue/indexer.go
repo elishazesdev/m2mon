@@ -1,4 +1,4 @@
-package indexer
+package morphoblue
 
 import (
 	"context"
@@ -10,50 +10,12 @@ import (
 	"time"
 
 	"github.com/elishazesdev/mv2mon/internal/database"
-	"github.com/elishazesdev/mv2mon/internal/indexer/morphoblue/abi"
+	"github.com/elishazesdev/mv2mon/internal/indexer/abi/morphoabi"
+	"github.com/elishazesdev/mv2mon/internal/indexer/caller"
 	"github.com/elishazesdev/mv2mon/internal/models"
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/types"
 )
-
-const MaxMorphoBlueFee = 0.25e18 // 25%
-
-// MarketParams (IMorpho.sol:6-11)
-//
-//	struct MarketParams {
-//	    address loanToken;
-//	    address collateralToken;
-//	    address oracle;
-//	    address irm;
-//	    uint256 lltv;
-//	}
-type MarketParams struct {
-	LoanToken       string // ex: USDC
-	CollateralToken string // ex: WETH
-	Oracle          string
-	Irm             string // interest rate model
-	LLTV            string // liquidation threshold
-}
-
-// Market (IMorpho.sol:26-33)
-//
-//	struct Market {
-//	    uint128 totalSupplyAssets;
-//	    uint128 totalSupplyShares;
-//	    uint128 totalBorrowAssets;
-//	    uint128 totalBorrowShares;
-//	    uint128 lastUpdate;
-//	    uint128 fee;
-//	}
-type Market struct {
-	TotalSupplyAssets *big.Int
-	TotalSupplyShares *big.Int
-	TotalBorrowAssets *big.Int
-	TotalBorrowShares *big.Int
-	LastUpdate        int64
-	Fee               *big.Int
-}
 
 const MorphoAddress = "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb"
 
@@ -67,21 +29,9 @@ const (
 	progressEveryBlocks = 1000
 )
 
-type LogFetcher interface {
-	FilterLogs(ctx context.Context, q ethereum.FilterQuery) ([]types.Log, error)
-}
-
 type Store interface {
 	Cursor(ctx context.Context, chainID int32) (*models.Cursor, error)
 	InitCursor(ctx context.Context, chainID int32, block int64, hash []byte) error
-}
-
-type HeadFetcher interface {
-	HeaderByNumber(ctx context.Context, blockNumber *big.Int) (*types.Header, error)
-}
-
-type BlockFetcher interface {
-	BlockNumber(ctx context.Context) (uint64, error)
 }
 
 var ErrInterrupted = errors.New("indexer: interrupted by shutdown")
@@ -89,23 +39,16 @@ var ErrInterrupted = errors.New("indexer: interrupted by shutdown")
 func Run(
 	ctx context.Context,
 	chainId int32,
-	logs LogFetcher,
 	store Store,
-	header HeadFetcher,
-	block BlockFetcher,
-	backend ChainBackend,
-) (map[[32]byte]*abi.MorphoCreateMarket, error) {
-	parser, err := NewParser(backend)
-	if err != nil {
-		return nil, err
-	}
-
+	backend caller.ChainBackend,
+	decoder *Decoder,
+) (map[MarketId]*morphoabi.MorphoCreateMarket, error) {
 	indexer := &indexer{
-		logs:          logs,
+		logs:          backend,
 		store:         store,
-		header:        header,
-		block:         block,
-		parser:        parser,
+		header:        backend,
+		block:         backend,
+		decoder:       decoder,
 		chainId:       chainId,
 		confirmations: 12,
 		endBlock:      18983124,
@@ -115,19 +58,21 @@ func Run(
 }
 
 type indexer struct {
-	logs          LogFetcher
-	store         Store
-	header        HeadFetcher
-	block         BlockFetcher
-	parser        *Parser
+	logs    caller.LogFetcher
+	header  caller.HeadFetcher
+	block   caller.BlockFetcher
+	store   Store
+	decoder *Decoder
+
+	// configurations
 	chainId       int32
 	confirmations uint64 // default 12
 	endBlock      uint64
 }
 
-func (i *indexer) run(ctx context.Context) (map[[32]byte]*abi.MorphoCreateMarket, error) {
+func (i *indexer) run(ctx context.Context) (map[MarketId]*morphoabi.MorphoCreateMarket, error) {
 	started := time.Now()
-	markets := map[[32]byte]*abi.MorphoCreateMarket{}
+	markets := map[MarketId]*morphoabi.MorphoCreateMarket{}
 
 	cur, err := i.store.Cursor(ctx, i.chainId)
 	if err != nil {
@@ -219,7 +164,7 @@ func (i *indexer) processChunk(
 	wantEnd uint64,
 	lastLogged *uint64,
 	started time.Time,
-) ([]*abi.MorphoCreateMarket, error) {
+) ([]*morphoabi.MorphoCreateMarket, error) {
 	from := uint64(cur.LastBlock) + 1
 	if from > wantEnd {
 		return nil, nil
@@ -249,7 +194,7 @@ func (i *indexer) processChunk(
 	return markets, nil
 }
 
-func (i *indexer) fetchChunk(ctx context.Context, from, wantEnd uint64) ([]*abi.MorphoCreateMarket, uint64, error) {
+func (i *indexer) fetchChunk(ctx context.Context, from, wantEnd uint64) ([]*morphoabi.MorphoCreateMarket, uint64, error) {
 	size := wantEnd - from + 1
 	for {
 		end := from + size - 1
@@ -257,7 +202,7 @@ func (i *indexer) fetchChunk(ctx context.Context, from, wantEnd uint64) ([]*abi.
 			FromBlock: new(big.Int).SetUint64(from),
 			ToBlock:   new(big.Int).SetUint64(end),
 			Addresses: []common.Address{common.HexToAddress(MorphoAddress)},
-			Topics:    [][]common.Hash{{i.parser.MustTopic(CreateMarket)}},
+			Topics:    [][]common.Hash{{i.decoder.MustTopic(CreateMarket)}},
 		}
 		logs, err := i.logs.FilterLogs(ctx, q)
 		if err != nil {
@@ -272,7 +217,7 @@ func (i *indexer) fetchChunk(ctx context.Context, from, wantEnd uint64) ([]*abi.
 			}
 			return nil, 0, fmt.Errorf("eth_getLogs %d..%d: %w", from, end, err)
 		}
-		res, err := i.parser.ParseLogs(ctx, logs)
+		res, err := i.decoder.DecodeMorphoCreateMarket(logs)
 		if err != nil {
 			return nil, 0, fmt.Errorf("decode chunk %d..%d: %w", from, end, err)
 		}
